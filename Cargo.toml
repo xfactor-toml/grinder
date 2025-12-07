@@ -1,0 +1,49 @@
+[package]
+name = "grinder"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Solana vanity address grinder with GPU acceleration"
+authors = ["Solana Grinder"]
+
+[features]
+default = []
+gpu = ["cudarc"]
+
+[dependencies]
+# CLI
+clap = { version = "4.4", features = ["derive"] }
+
+# Parallelism
+rayon = "1.8"
+num_cpus = "1.16"
+crossbeam-channel = "0.5"
+
+# Crypto primitives for Ed25519 (Solana-compatible)
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = { version = "0.8", features = ["small_rng"] }
+sha2 = "0.10"
+
+# Base58 encoding (Solana uses base58)
+bs58 = "0.5"
+
+# GPU support (optional) - CUDA 12.4
+cudarc = { version = "0.12", optional = true, features = ["cuda-12040"] }
+
+# Utilities
+parking_lot = "0.12"
+indicatif = "0.17"
+console = "0.15"
+colored = "2.1"
+ctrlc = "3.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# panic = "abort"  # Disabled to allow catch_unwind for GPU detection
+strip = true
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 4
