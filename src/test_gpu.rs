@@ -1,8 +1,10 @@
 // Test GPU Ed25519 implementation against CPU
-use cudarc::driver::{CudaDevice, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaDevice, CudaSlice, LaunchAsync, LaunchConfig};
 use cudarc::nvrtc::compile_ptx_with_opts;
 use ed25519_dalek::SigningKey;
 use sha2::{Sha512, Digest};
+use rand::rngs::SmallRng;
+use rand::{RngCore, SeedableRng};
 
 const TEST_KERNEL: &str = r#"
 typedef unsigned long long u64;
@@ -17,14 +19,19 @@ __device__ __constant__ u64 D2[5] = {
     0x69B9426B2F159, 0x35050762ADD7A, 0x3CF44C0038052, 0x6738CC7407977, 0x2406D9DC56DFF
 };
 
-// Base point X coordinate in radix-2^51
-__device__ __constant__ u64 BASE_X[5] = {
-    0x62D608F25D51A, 0x412A4B4F6592A, 0x75B7171A4B31D, 0x1FF60527118FE, 0x216936D3CD6E5
+// Base point in canonical little-endian byte representation
+__device__ __constant__ u8 BASE_X_BYTES[32] = {
+    0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9,
+    0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69,
+    0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0,
+    0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21
 };
 
-// Base point Y = 4/5 mod p in radix-2^51
-__device__ __constant__ u64 BASE_Y[5] = {
-    0x6666666666658, 0x6666666666666, 0x6666666666666, 0x6666666666666, 0x6666666666666
+__device__ __constant__ u8 BASE_Y_BYTES[32] = {
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66
 };
 
 __device__ __constant__ u64 SHA512_K[80] = {
@@ -65,6 +72,30 @@ __device__ __forceinline__ u64 sigma0(u64 x) { return rotr64(x, 1) ^ rotr64(x, 8
 __device__ __forceinline__ u64 sigma1(u64 x) { return rotr64(x, 19) ^ rotr64(x, 61) ^ (x >> 6); }
 
 __device__ void sha512_32(const u8* input, u8* output) {
+    // Use local const array for K constants - most reliable
+    const u64 K[80] = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+    };
+    
     u64 H[8] = {
         0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
         0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
@@ -85,7 +116,7 @@ __device__ void sha512_32(const u8* input, u8* output) {
     u64 a = H[0], b = H[1], c = H[2], d = H[3];
     u64 e = H[4], f = H[5], g = H[6], h = H[7];
     for (int i = 0; i < 80; i++) {
-        u64 T1 = h + Sigma1(e) + Ch(e, f, g) + SHA512_K[i] + W[i];
+        u64 T1 = h + Sigma1(e) + Ch(e, f, g) + K[i] + W[i];
         u64 T2 = Sigma0(a) + Maj(a, b, c);
         h = g; g = f; f = e; e = d + T1;
         d = c; c = b; b = a; a = T1 + T2;
@@ -103,6 +134,20 @@ __device__ void sha512_32(const u8* input, u8* output) {
 __device__ void fe_copy(Fe* r, const Fe* a) { for (int i = 0; i < 5; i++) r->v[i] = a->v[i]; }
 __device__ void fe_0(Fe* r) { for (int i = 0; i < 5; i++) r->v[i] = 0; }
 __device__ void fe_1(Fe* r) { r->v[0] = 1; r->v[1] = r->v[2] = r->v[3] = r->v[4] = 0; }
+
+__device__ void fe_frombytes(Fe* r, const u8* s) {
+    u64 h0 = (u64)s[0] | ((u64)s[1] << 8) | ((u64)s[2] << 16) | ((u64)s[3] << 24) |
+             ((u64)s[4] << 32) | ((u64)s[5] << 40) | ((u64)(s[6] & 0x07) << 48);
+    u64 h1 = ((u64)s[6] >> 3) | ((u64)s[7] << 5) | ((u64)s[8] << 13) | ((u64)s[9] << 21) |
+             ((u64)s[10] << 29) | ((u64)s[11] << 37) | ((u64)(s[12] & 0x3F) << 45);
+    u64 h2 = ((u64)s[12] >> 6) | ((u64)s[13] << 2) | ((u64)s[14] << 10) | ((u64)s[15] << 18) |
+             ((u64)s[16] << 26) | ((u64)s[17] << 34) | ((u64)s[18] << 42) | ((u64)(s[19] & 0x01) << 50);
+    u64 h3 = ((u64)s[19] >> 1) | ((u64)s[20] << 7) | ((u64)s[21] << 15) | ((u64)s[22] << 23) |
+             ((u64)s[23] << 31) | ((u64)s[24] << 39) | ((u64)(s[25] & 0x0F) << 47);
+    u64 h4 = ((u64)s[25] >> 4) | ((u64)s[26] << 4) | ((u64)s[27] << 12) | ((u64)s[28] << 20) |
+             ((u64)s[29] << 28) | ((u64)s[30] << 36) | ((u64)s[31] << 44);
+    r->v[0] = h0; r->v[1] = h1; r->v[2] = h2; r->v[3] = h3; r->v[4] = h4;
+}
 
 __device__ void fe_add(Fe* r, const Fe* a, const Fe* b) {
     for (int i = 0; i < 5; i++) r->v[i] = a->v[i] + b->v[i];
@@ -304,11 +349,10 @@ __device__ void sc_clamp(u8* s) {
 }
 
 __device__ void ge_scalarmult_base(GeP3* r, const u8* scalar) {
+    // Load base point from canonical byte representation
     GeP3 B;
-    B.X.v[0] = BASE_X[0]; B.X.v[1] = BASE_X[1]; B.X.v[2] = BASE_X[2]; 
-    B.X.v[3] = BASE_X[3]; B.X.v[4] = BASE_X[4];
-    B.Y.v[0] = BASE_Y[0]; B.Y.v[1] = BASE_Y[1]; B.Y.v[2] = BASE_Y[2]; 
-    B.Y.v[3] = BASE_Y[3]; B.Y.v[4] = BASE_Y[4];
+    fe_frombytes(&B.X, BASE_X_BYTES);
+    fe_frombytes(&B.Y, BASE_Y_BYTES);
     fe_1(&B.Z);
     fe_mul(&B.T, &B.X, &B.Y);
     ge_p3_0(r);
@@ -362,15 +406,86 @@ extern "C" __global__ void test_basepoint(
     unsigned char* x_out,
     unsigned char* y_out
 ) {
-    GeP3 B;
-    B.X.v[0] = BASE_X[0]; B.X.v[1] = BASE_X[1]; B.X.v[2] = BASE_X[2]; 
-    B.X.v[3] = BASE_X[3]; B.X.v[4] = BASE_X[4];
-    B.Y.v[0] = BASE_Y[0]; B.Y.v[1] = BASE_Y[1]; B.Y.v[2] = BASE_Y[2]; 
-    B.Y.v[3] = BASE_Y[3]; B.Y.v[4] = BASE_Y[4];
-    fe_1(&B.Z);
+    // Load base point from canonical byte representation and convert back
+    Fe X, Y;
+    fe_frombytes(&X, BASE_X_BYTES);
+    fe_frombytes(&Y, BASE_Y_BYTES);
     
-    fe_tobytes(x_out, &B.X);
-    fe_tobytes(y_out, &B.Y);
+    fe_tobytes(x_out, &X);
+    fe_tobytes(y_out, &Y);
+}
+
+// Simple test: just copy input to verify data transfer
+extern "C" __global__ void test_copy_seed(
+    const unsigned char* seed_in,
+    unsigned char* seed_out
+) {
+    for (int i = 0; i < 32; i++) seed_out[i] = seed_in[i];
+}
+
+// Debug: output final H state after all 80 rounds
+extern "C" __global__ void test_sha512_full(
+    const unsigned char* seed_in,
+    unsigned long long* state_out
+) {
+    const u64 K[80] = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+    };
+    
+    u8 input[32];
+    for (int i = 0; i < 32; i++) input[i] = seed_in[i];
+    
+    u64 H[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+        0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+        0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    
+    u64 W[80];
+    for (int i = 0; i < 4; i++) {
+        W[i] = ((u64)input[i*8] << 56) | ((u64)input[i*8+1] << 48) |
+               ((u64)input[i*8+2] << 40) | ((u64)input[i*8+3] << 32) |
+               ((u64)input[i*8+4] << 24) | ((u64)input[i*8+5] << 16) |
+               ((u64)input[i*8+6] << 8) | (u64)input[i*8+7];
+    }
+    W[4] = 0x8000000000000000ULL;
+    for (int i = 5; i < 15; i++) W[i] = 0;
+    W[15] = 256;
+    for (int i = 16; i < 80; i++) W[i] = sigma1(W[i-2]) + W[i-7] + sigma0(W[i-15]) + W[i-16];
+    
+    u64 a = H[0], b = H[1], c = H[2], d = H[3];
+    u64 e = H[4], f = H[5], g = H[6], h = H[7];
+    
+    // All 80 rounds
+    for (int i = 0; i < 80; i++) {
+        u64 T1 = h + Sigma1(e) + Ch(e, f, g) + K[i] + W[i];
+        u64 T2 = Sigma0(a) + Maj(a, b, c);
+        h = g; g = f; f = e; e = d + T1;
+        d = c; c = b; b = a; a = T1 + T2;
+    }
+    
+    state_out[0] = a;
+    state_out[1] = e;
 }
 
 extern "C" __global__ void test_ed25519(
@@ -411,7 +526,7 @@ pub fn test_gpu_ed25519() -> Result<(), String> {
         ..Default::default()
     }).map_err(|e| format!("Compile error: {}", e))?;
     
-    dev.load_ptx(ptx, "test", &["test_basepoint", "test_ed25519"]).map_err(|e| e.to_string())?;
+    dev.load_ptx(ptx, "test", &["test_basepoint", "test_copy_seed", "test_sha512_full", "test_ed25519"]).map_err(|e| e.to_string())?;
     
     // First, test the base point
     println!("=== Testing Base Point ===");
@@ -449,12 +564,38 @@ pub fn test_gpu_ed25519() -> Result<(), String> {
     println!("Expected Y: {:02x?}", &expected_y[..8]);
     println!("Y match: {}", if gpu_y == expected_y { "✅" } else { "❌" });
     
-    // Test SHA-512
-    println!("\n=== Testing SHA-512 ===");
+    // Test data transfer first
+    println!("\n=== Testing Data Transfer ===");
     let seed: [u8; 32] = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
         17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
     ];
+    
+    let copy_func = dev.get_func("test", "test_copy_seed").ok_or("No copy function")?;
+    let seed_in = dev.htod_copy(seed.to_vec()).map_err(|e| e.to_string())?;
+    let mut seed_out: CudaSlice<u8> = dev.alloc_zeros(32).map_err(|e| e.to_string())?;
+    unsafe { copy_func.launch(cfg, (&seed_in, &mut seed_out)) }.map_err(|e| e.to_string())?;
+    let mut gpu_seed_copy = vec![0u8; 32];
+    dev.dtoh_sync_copy_into(&seed_out, &mut gpu_seed_copy).map_err(|e| e.to_string())?;
+    let seed_transfer_ok = gpu_seed_copy == seed.to_vec();
+    println!("Input seed:  {:02x?}...", &seed[..8]);
+    println!("GPU copy:    {:02x?}...", &gpu_seed_copy[..8]);
+    println!("Transfer OK: {}", if seed_transfer_ok { "✅" } else { "❌" });
+    
+    // Test SHA-512 Full (all 80 rounds)
+    println!("\n=== Testing SHA-512 Full ===");
+    let full_func = dev.get_func("test", "test_sha512_full").ok_or("No full function")?;
+    let seed_full = dev.htod_copy(seed.to_vec()).map_err(|e| e.to_string())?;
+    let mut state_out: CudaSlice<u64> = dev.alloc_zeros(2).map_err(|e| e.to_string())?;
+    unsafe { full_func.clone().launch(cfg, (&seed_full, &mut state_out)) }.map_err(|e| e.to_string())?;
+    let mut state_values = vec![0u64; 2];
+    dev.dtoh_sync_copy_into(&state_out, &mut state_values).map_err(|e| e.to_string())?;
+    // Expected after 40 rounds: a = bacb341158dc03f7, e = 3f038680c854a742
+    println!("GPU a = {:016x} (expect bacb341158dc03f7)", state_values[0]);
+    println!("GPU e = {:016x} (expect 3f038680c854a742)", state_values[1]);
+    
+    // Test SHA-512
+    println!("\n=== Testing SHA-512 ===");
     
     // CPU SHA-512
     let mut hasher = Sha512::new();
@@ -519,6 +660,282 @@ pub fn test_gpu_ed25519() -> Result<(), String> {
         println!("GPU scalar:      {:02x?}...", &gpu_scalar[..8]);
         println!("Scalar match: {}", if gpu_scalar == expected_scalar { "✅" } else { "❌" });
     }
+    
+    Ok(())
+}
+
+/// Comprehensive verification test: GPU implementation vs CPU implementation
+/// Tests multiple random seeds to ensure GPU produces identical results to CPU
+pub fn verify_gpu_against_cpu(num_tests: usize) -> Result<(), String> {
+    println!("\n{}", "=".repeat(70));
+    println!("  GPU vs CPU Verification Test ({} random seeds)", num_tests);
+    println!("{}\n", "=".repeat(70));
+    
+    let dev = CudaDevice::new(0).map_err(|e| format!("Failed to create CUDA device: {}", e))?;
+    println!("✓ CUDA device: {}", dev.name().unwrap_or_else(|_| "Unknown".to_string()));
+    
+    // Compile the test kernel
+    let ptx = compile_ptx_with_opts(TEST_KERNEL, cudarc::nvrtc::CompileOptions {
+        arch: Some("sm_80"),
+        options: vec!["--device-int128".to_string()],
+        ..Default::default()
+    }).map_err(|e| format!("Compile error: {}", e))?;
+    
+    dev.load_ptx(ptx, "test", &["test_basepoint", "test_copy_seed", "test_sha512_full", "test_ed25519"]).map_err(|e| e.to_string())?;
+    println!("✓ Kernel compiled and loaded\n");
+    
+    let func = dev.get_func("test", "test_ed25519").ok_or("Failed to get test_ed25519 function")?;
+    let cfg = LaunchConfig { block_dim: (1, 1, 1), grid_dim: (1, 1, 1), shared_mem_bytes: 0 };
+    
+    // Allocate GPU buffers once
+    let mut hash_gpu: CudaSlice<u8> = dev.alloc_zeros(64).map_err(|e| e.to_string())?;
+    let mut scalar_gpu: CudaSlice<u8> = dev.alloc_zeros(32).map_err(|e| e.to_string())?;
+    let mut pubkey_gpu: CudaSlice<u8> = dev.alloc_zeros(32).map_err(|e| e.to_string())?;
+    
+    let mut rng = SmallRng::from_entropy();
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut failures: Vec<(usize, [u8; 32], String)> = Vec::new();
+    
+    println!("Running tests...\n");
+    
+    for i in 0..num_tests {
+        // Generate random seed
+        let mut seed = [0u8; 32];
+        rng.fill_bytes(&mut seed);
+        
+        // CPU implementation (known correct - ed25519-dalek)
+        let signing_key = SigningKey::from_bytes(&seed);
+        let cpu_pubkey = signing_key.verifying_key();
+        let cpu_pubkey_bytes = cpu_pubkey.as_bytes();
+        let cpu_address = bs58::encode(cpu_pubkey_bytes).into_string();
+        
+        // GPU implementation
+        let seed_gpu = dev.htod_copy(seed.to_vec()).map_err(|e| e.to_string())?;
+        
+        unsafe {
+            func.clone().launch(cfg, (
+                &seed_gpu,
+                &mut hash_gpu,
+                &mut scalar_gpu,
+                &mut pubkey_gpu,
+            ))
+        }.map_err(|e| e.to_string())?;
+        
+        let mut gpu_pubkey = vec![0u8; 32];
+        dev.dtoh_sync_copy_into(&pubkey_gpu, &mut gpu_pubkey).map_err(|e| e.to_string())?;
+        let gpu_address = bs58::encode(&gpu_pubkey).into_string();
+        
+        // Compare results
+        let pubkey_matches = gpu_pubkey == cpu_pubkey_bytes;
+        let address_matches = gpu_address == cpu_address;
+        
+        if pubkey_matches && address_matches {
+            passed += 1;
+            // Print progress every 100 tests or at key milestones
+            if (i + 1) % 100 == 0 || i + 1 == num_tests {
+                print!("\r  Progress: {}/{} tests ({} passed, {} failed)", 
+                    i + 1, num_tests, passed, failed);
+                std::io::Write::flush(&mut std::io::stdout()).ok();
+            }
+        } else {
+            failed += 1;
+            let error_msg = if !pubkey_matches {
+                format!("Pubkey mismatch: CPU={:02x?}... GPU={:02x?}...", 
+                    &cpu_pubkey_bytes[..8], &gpu_pubkey[..8])
+            } else {
+                format!("Address mismatch: CPU={} GPU={}", cpu_address, gpu_address)
+            };
+            failures.push((i, seed, error_msg));
+            
+            // Print failure immediately
+            println!("\n  ❌ Test {} FAILED", i);
+            println!("     Seed: {:02x?}...", &seed[..8]);
+        }
+    }
+    
+    println!("\n");
+    
+    // Summary
+    println!("{}", "=".repeat(70));
+    println!("  VERIFICATION RESULTS");
+    println!("{}", "=".repeat(70));
+    println!("  Total tests:  {}", num_tests);
+    println!("  Passed:       {} ✅", passed);
+    println!("  Failed:       {} {}", failed, if failed > 0 { "❌" } else { "" });
+    println!("  Success rate: {:.2}%", (passed as f64 / num_tests as f64) * 100.0);
+    
+    if !failures.is_empty() {
+        println!("\n  First 5 failures:");
+        for (i, (test_num, seed, error)) in failures.iter().take(5).enumerate() {
+            println!("    {}. Test #{}: {}", i + 1, test_num, error);
+            println!("       Seed: {:02x?}", seed);
+        }
+    }
+    
+    println!("{}\n", "=".repeat(70));
+    
+    if failed > 0 {
+        Err(format!("{} tests failed out of {}", failed, num_tests))
+    } else {
+        println!("✓ All {} tests passed! GPU implementation matches CPU.\n", num_tests);
+        Ok(())
+    }
+}
+
+/// Batch verification test: Tests GPU with batch processing (similar to production)
+/// This tests the production kernel path more closely
+pub fn verify_gpu_batch_against_cpu(batch_size: usize, num_seeds: usize) -> Result<(), String> {
+    use super::gpu::CUDA_ED25519_KERNEL;
+    
+    println!("\n{}", "=".repeat(70));
+    println!("  GPU Batch vs CPU Verification Test");
+    println!("  Batch size: {}, Seeds to verify: {}", batch_size, num_seeds);
+    println!("{}\n", "=".repeat(70));
+    
+    let dev = CudaDevice::new(0).map_err(|e| format!("Failed to create CUDA device: {}", e))?;
+    println!("✓ CUDA device: {}", dev.name().unwrap_or_else(|_| "Unknown".to_string()));
+    
+    // Compile the production kernel
+    let ptx = compile_ptx_with_opts(CUDA_ED25519_KERNEL, cudarc::nvrtc::CompileOptions {
+        arch: Some("sm_80"),
+        options: vec!["--device-int128".to_string()],
+        ..Default::default()
+    }).map_err(|e| format!("Compile error: {}", e))?;
+    
+    dev.load_ptx(ptx, "ed25519", &["ed25519_grind"]).map_err(|e| e.to_string())?;
+    let func = dev.get_func("ed25519", "ed25519_grind").ok_or("Failed to get kernel")?;
+    println!("✓ Production kernel compiled and loaded\n");
+    
+    let threads_per_block = 256u32;
+    let num_blocks = (batch_size as u32 + threads_per_block - 1) / threads_per_block;
+    
+    // Initialize RNG states from known seeds so we can reproduce on CPU
+    let mut rng = SmallRng::seed_from_u64(12345); // Fixed seed for reproducibility
+    let initial_states: Vec<u64> = (0..batch_size).map(|_| rng.next_u64()).collect();
+    let mut states_gpu = dev.htod_copy(initial_states.clone()).map_err(|e| e.to_string())?;
+    
+    // Results buffer: [seed(32) + pubkey(32) + addr(50) + addr_len(1)] * batch = 115 bytes each
+    let mut results_gpu: CudaSlice<u8> = dev.alloc_zeros(batch_size * 115).map_err(|e| e.to_string())?;
+    let mut results_match: CudaSlice<i32> = dev.alloc_zeros(batch_size).map_err(|e| e.to_string())?;
+    
+    // Config: [batch_size, num_prefixes, suffix_len, case_insensitive, prefix_total_len]
+    // Empty patterns - we're just testing key generation, not matching
+    let config = vec![batch_size as i32, 0, 0, 0, 0];
+    let config_gpu = dev.htod_copy(config).map_err(|e| e.to_string())?;
+    let prefix_info: Vec<i32> = vec![];
+    let prefix_info_gpu = dev.htod_copy(prefix_info).map_err(|e| e.to_string())?;
+    let patterns: Vec<u8> = vec![0]; // Dummy pattern
+    let patterns_gpu = dev.htod_copy(patterns).map_err(|e| e.to_string())?;
+    
+    println!("Running GPU batch...");
+    
+    // Launch kernel
+    let launch_cfg = LaunchConfig {
+        block_dim: (threads_per_block, 1, 1),
+        grid_dim: (num_blocks, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    
+    unsafe {
+        func.launch(launch_cfg, (
+            &mut states_gpu,
+            &mut results_gpu,
+            &mut results_match,
+            &config_gpu,
+            &prefix_info_gpu,
+            &patterns_gpu,
+        ))
+    }.map_err(|e| e.to_string())?;
+    
+    // Copy results back
+    let mut results = vec![0u8; batch_size * 115];
+    dev.dtoh_sync_copy_into(&results_gpu, &mut results).map_err(|e| e.to_string())?;
+    
+    println!("Verifying {} seeds against CPU...\n", num_seeds.min(batch_size));
+    
+    let mut passed = 0;
+    let mut failed = 0;
+    let verify_count = num_seeds.min(batch_size);
+    
+    for i in 0..verify_count {
+        let base = i * 115;
+        let gpu_seed: [u8; 32] = results[base..base+32].try_into().unwrap();
+        let gpu_pubkey: [u8; 32] = results[base+32..base+64].try_into().unwrap();
+        let addr_len = results[base + 114] as usize;
+        let gpu_address = String::from_utf8_lossy(&results[base+64..base+64+addr_len]).to_string();
+        
+        // CPU implementation with the same seed
+        let signing_key = SigningKey::from_bytes(&gpu_seed);
+        let cpu_pubkey = signing_key.verifying_key();
+        let cpu_pubkey_bytes = cpu_pubkey.as_bytes();
+        let cpu_address = bs58::encode(cpu_pubkey_bytes).into_string();
+        
+        let pubkey_matches = &gpu_pubkey[..] == cpu_pubkey_bytes;
+        let address_matches = gpu_address == cpu_address;
+        
+        if pubkey_matches && address_matches {
+            passed += 1;
+        } else {
+            failed += 1;
+            if failed <= 5 {
+                println!("  ❌ Test {} FAILED", i);
+                println!("     Seed: {:02x?}...", &gpu_seed[..8]);
+                println!("     CPU pubkey:  {:02x?}...", &cpu_pubkey_bytes[..8]);
+                println!("     GPU pubkey:  {:02x?}...", &gpu_pubkey[..8]);
+                println!("     CPU address: {}", cpu_address);
+                println!("     GPU address: {}", gpu_address);
+            }
+        }
+        
+        if (i + 1) % 100 == 0 || i + 1 == verify_count {
+            print!("\r  Progress: {}/{} ({} passed, {} failed)", 
+                i + 1, verify_count, passed, failed);
+            std::io::Write::flush(&mut std::io::stdout()).ok();
+        }
+    }
+    
+    println!("\n");
+    
+    // Summary
+    println!("{}", "=".repeat(70));
+    println!("  BATCH VERIFICATION RESULTS");
+    println!("{}", "=".repeat(70));
+    println!("  Total verified: {}", verify_count);
+    println!("  Passed:         {} ✅", passed);
+    println!("  Failed:         {} {}", failed, if failed > 0 { "❌" } else { "" });
+    println!("  Success rate:   {:.2}%", (passed as f64 / verify_count as f64) * 100.0);
+    println!("{}\n", "=".repeat(70));
+    
+    if failed > 0 {
+        Err(format!("{} tests failed out of {}", failed, verify_count))
+    } else {
+        println!("✓ All {} tests passed! GPU batch implementation matches CPU.\n", verify_count);
+        Ok(())
+    }
+}
+
+/// Run all GPU verification tests
+pub fn run_all_verification_tests() -> Result<(), String> {
+    println!("\n{}", "╔".to_string() + &"═".repeat(68) + "╗");
+    println!("║{:^68}║", " GPU vs CPU COMPREHENSIVE VERIFICATION ");
+    println!("{}", "╚".to_string() + &"═".repeat(68) + "╝");
+    
+    // Test 1: Basic GPU Ed25519 test
+    println!("\n[1/3] Running basic GPU Ed25519 test...");
+    test_gpu_ed25519()?;
+    
+    // Test 2: Random seed verification (1000 seeds)
+    println!("\n[2/3] Running random seed verification (1000 seeds)...");
+    verify_gpu_against_cpu(1000)?;
+    
+    // Test 3: Batch verification (similar to production)
+    println!("\n[3/3] Running batch verification test...");
+    verify_gpu_batch_against_cpu(1024, 500)?;
+    
+    println!("\n{}", "╔".to_string() + &"═".repeat(68) + "╗");
+    println!("║{:^68}║", " ALL VERIFICATION TESTS PASSED! ✓ ");
+    println!("{}", "╚".to_string() + &"═".repeat(68) + "╝\n");
     
     Ok(())
 }

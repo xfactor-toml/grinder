@@ -55,6 +55,10 @@ struct Args {
     /// Run GPU test to verify Ed25519 implementation
     #[arg(long)]
     test_gpu: bool,
+
+    /// Run comprehensive GPU vs CPU verification tests
+    #[arg(long)]
+    verify_gpu: bool,
 }
 
 #[derive(Clone)]
@@ -158,6 +162,18 @@ fn main() {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("GPU test failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Run comprehensive GPU verification if requested
+    #[cfg(feature = "gpu")]
+    if args.verify_gpu {
+        match test_gpu::run_all_verification_tests() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("GPU verification failed: {}", e);
                 std::process::exit(1);
             }
         }
